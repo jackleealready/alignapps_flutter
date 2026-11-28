@@ -6,7 +6,7 @@ AlignApps 归因 SDK 的 Flutter 桥接插件，支持 Android 与 iOS。
 
 - Android：内置 AlignApps 原生 Android SDK（`android/libs/alignapps-sdk.jar`）。
 - iOS：`ios/Classes` 内含原生 Swift 实现，iOS 14.5+。
-- iOS 使用 IDFV、IDFA（ATT 授权后）、SKAdNetwork、Google ODM；ATT 拒绝时用 Meta `anon_id` 提升匹配。
+- iOS 使用 IDFV、IDFA（ATT 授权后）、SKAdNetwork、Google ODM；ATT 拒绝时不采集/不回传 Meta `anon_id`，与 Adjust 一致。
 
 ## 准备内容
 
@@ -47,7 +47,7 @@ dependencies:
 
   # 仅 iOS 需要（Android 不会调用）
   app_tracking_transparency: ^2.0.7   # 请求 ATT
-  facebook_app_events: ^0.34.0        # 只取 Meta anon_id
+  facebook_app_events: ^0.34.0        # 只取 Meta anon_id（ATT 授权时）
 ```
 
 ### 第二步：平台额外配置
@@ -157,17 +157,20 @@ Future<void> initAlignApps({
   int maxRetries = 10,
 }) async {
   String? metaAnonId;
+  TrackingStatus? attStatus;
 
   if (Platform.isIOS) {
     // 1) 先做引导/ATT，再初始化；不要在 App 启动时直接 init。
-    await AppTrackingTransparency.requestTrackingAuthorization();
+    attStatus = await AppTrackingTransparency.requestTrackingAuthorization();
 
-    // 2) 只拿 anon_id，不上报事件、不采集 IDFA。
-    final fb = FacebookAppEvents();
-    await fb.setAutoLogAppEventsEnabled(false);
-    await fb.setAdvertiserIdCollectionEnabled(false);
-    await fb.initializeSdk();
-    metaAnonId = await _readAnonId(fb);
+    // 2) 只有 ATT 授权时才读取 Meta anon_id；拒绝时不采集、不回传。
+    if (attStatus == TrackingStatus.authorized) {
+      final fb = FacebookAppEvents();
+      await fb.setAutoLogAppEventsEnabled(false);
+      await fb.setAdvertiserIdCollectionEnabled(false);
+      await fb.initializeSdk();
+      metaAnonId = await _readAnonId(fb);
+    }
   }
 
   // 3) 初始化 AlignApps（Android 到这就结束）。
@@ -184,8 +187,10 @@ Future<void> initAlignApps({
     ),
   );
 
-  // 4) 初始化时没拿到：每 3 秒重试，拿到后补传（不阻塞 install）。
-  if (Platform.isIOS && metaAnonId == null) {
+  // 4) 只有 ATT 授权且初始化时没拿到，才重试补传。
+  if (Platform.isIOS &&
+      attStatus == TrackingStatus.authorized &&
+      metaAnonId == null) {
     unawaited(_retryMetaAnonId(retryInterval, maxRetries));
   }
 }
@@ -212,7 +217,7 @@ Future<void> _retryMetaAnonId(Duration interval, int maxRetries) async {
 >
 > `ios/Flutter/AlignappsPrivacyDomain.txt` 里的 `consent.example.com` 是 iOS 的 consent 域：ATT 已授权且 `advertisingId=true` 时 SDK 会从隐私清单读取它并走这个域；其他情况走 `serverUrl`。不要把它填到 `serverUrl`，Android 也不会用它。
 
-> 默认总是采集 `anon_id`：投不投 Meta 会变，采集本身没有副作用，这样不用为了开关反复发版。接入方只调 `initAlignApps()` 即可。
+> `anon_id` 只在 ATT 授权后才采集：拒绝 ATT 时不读取、不写入、不回传，避免 Apple 5.1.2(i) 风险；拒绝场景靠 SKAdNetwork / Google ODM / 服务端兜底。
 
 ## 把 installId 传给业务服务端
 
@@ -237,14 +242,17 @@ final installId = await AlignappsFlutter.getInstallId();
 **Q：FacebookAppID 会变怎么办？**
 它只在接入方自己的 `Info.plist` 里，AlignApps 不写死。换 Meta App 时改 `FacebookAppID` / `FacebookClientToken` / `fb[APP_ID]` 即可，Dart 代码不用动；`anon_id` 读取逻辑自动适配。
 
+**Q：ATT 拒绝后还能用 anon_id 吗？**
+不会。SDK 会忽略并清理 `anon_id`，拒绝场景靠 SKAdNetwork / Google ODM / 服务端兜底。
+
 **Q：可以只拿 anon_id、不让 Facebook 上报事件吗？**
-可以。方法里已经：
+可以，仅在 ATT 授权时读取。方法里已经：
 - `setAutoLogAppEventsEnabled(false)`：关闭 Meta 自动事件上报；
 - `setAdvertiserIdCollectionEnabled(false)`：不让 FBSDK 采集 IDFA。
 事件统一由 AlignApps 上送。注意 FBSDK 初始化本身仍会初始化 SDK，但不会记录 app 事件。
 
 **Q：以后不投 Meta 了怎么办？**
-不用改代码。`anon_id` 会一直采集，但不投 Meta 时平台不会用到它，没有副作用；如果某天想彻底移除 Meta SDK，再删掉 iOS 那段和对应依赖即可。
+不用改代码。`anon_id` 只在 ATT 授权时采集，不投 Meta 时平台不会用到它，没有副作用；如果某天想彻底移除 Meta SDK，再删掉 iOS 那段和对应依赖即可。
 
 **Q：需要接 Firebase / GA4 吗？**
 不需要，与 AlignApps 归因无关。
