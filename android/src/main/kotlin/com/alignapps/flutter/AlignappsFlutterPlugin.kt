@@ -171,8 +171,15 @@ class AlignappsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
             )
             try {
                 val advertising = AdvertisingIdClient.getAdvertisingIdInfo(context)
-                info["advertising_id"] = advertising.id
-                info["lat"] = advertising.isLimitAdTrackingEnabled
+                val lat = advertising.isLimitAdTrackingEnabled
+                val rawId = advertising.id
+                val consent = AlignApps.getConsent()
+                val valid = !lat &&
+                    consent.advertisingId &&
+                    !rawId.isNullOrBlank() &&
+                    rawId != ZERO_ADVERTISING_ID
+                info["advertising_id"] = if (valid) rawId else null
+                info["lat"] = lat
             } catch (_: Throwable) {
                 info["advertising_id"] = null
                 info["lat"] = null
@@ -251,5 +258,6 @@ class AlignappsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
 
     private companion object {
         const val CHANNEL_NAME = "com.alignapps/flutter"
+        const val ZERO_ADVERTISING_ID = "00000000-0000-0000-0000-000000000000"
     }
 }
