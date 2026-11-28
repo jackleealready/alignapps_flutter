@@ -326,6 +326,16 @@ final class AlignappsCore {
 
     func requestTrackingAuthorization(completion: @escaping (Int) -> Void) {
         if #available(iOS 14, *) {
+            let description = Bundle.main.object(
+                forInfoDictionaryKey: "NSUserTrackingUsageDescription"
+            ) as? String
+            guard let description,
+                  !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                logger.error("NSUserTrackingUsageDescription missing; skipping ATT request")
+                sanitizeTrackingSignalsIfNeeded()
+                completion(Int(ATTrackingManager.AuthorizationStatus.denied.rawValue))
+                return
+            }
             ATTrackingManager.requestTrackingAuthorization { [weak self] status in
                 if let self {
                     self.refreshIdfa()

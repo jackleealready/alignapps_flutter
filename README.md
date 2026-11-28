@@ -43,7 +43,7 @@ dependencies:
   alignapps_flutter:
     git:
       url: https://github.com/jackleealready/alignapps_flutter.git
-      ref: v0.5.0
+      ref: v0.5.1
 
   # 仅 iOS 需要（Android 不会调用）
   app_tracking_transparency: ^2.0.7   # 请求 ATT
@@ -230,9 +230,9 @@ final installId = await AlignappsFlutter.getInstallId();
 
 > 客户端不需要调用 `track` / `trackPurchase`；安装事件由 SDK 初始化时自动上报。
 
-## 从 0.4.x 升级到 0.5.0
+## 从 0.4.x 升级到 0.5.1
 
-1. 把 `ref` 改成 `v0.5.0`（或你实际发布的分支/commit）。
+1. 把 `ref` 改成 `v0.5.1`（或你实际发布的分支/commit）。
 2. 执行 `flutter pub get`；如果 `pubspec.lock` 仍锁定旧 commit，执行 `flutter pub upgrade alignapps_flutter`。
 3. 按第三步创建 `ios/Flutter/AlignappsPrivacyDomain.txt`（写 consent 域）。
 4. 重新 `pod install`。缺少该文件时 iOS 构建会失败（这是有意设计）。
