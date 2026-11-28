@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.2 - 2026-11-27
+
+- iOS: 修复每次启动重复创建 install 事件的问题；install 事件只创建一次，避免重复上报 install。
+
 ## 0.5.1 - 2026-11-27
 
 - iOS: 隐私清单改为构建期自动注入。宿主在 `ios/Flutter/AlignappsPrivacyDomain.txt`（或 `ALIGNAPPS_TRACKING_DOMAIN`）提供独立归因域名，插件的 `ios/inject_privacy_domain.sh` 会把域名写入 `alignapps_flutter_privacy.bundle/PrivacyInfo.xcprivacy`。

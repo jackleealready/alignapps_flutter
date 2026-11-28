@@ -71,7 +71,7 @@ final class AlignappsCore {
             storage.sessionId = UUID().uuidString.lowercased()
             storage.sessionStartedAt = Date().timeIntervalSince1970
         }
-        if storage.installEventId == nil || queue.installEvent() == nil {
+        if storage.installEventId == nil {
             let event = buildInstallEvent()
             storage.installEventId = event["event_id"] as? String
             queue.add(event)
