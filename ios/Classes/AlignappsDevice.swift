@@ -5,7 +5,7 @@ import Foundation
 import UIKit
 
 struct AlignappsDevice {
-    static let sdkVersion = "0.5.2"
+    static let sdkVersion = "0.5.3"
 
     static func attStatus() -> String {
         if #available(iOS 14, *) {

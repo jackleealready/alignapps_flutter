@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 - 2026-11-29
+
+- iOS: 修复启动死锁。`start()` 持有非递归 `NSLock` 时调用 `flush()` / `startSessionIfNeeded()`，导致二次启动（session 过期）或 `enableOdm=false` 首次启动时同线程重入锁卡死（8badf0d）。改为初始化完成后释放锁再执行 flush。
+
 ## 0.5.2 - 2026-11-27
 
 - iOS: 修复每次启动重复创建 install 事件的问题；install 事件只创建一次，避免重复上报 install。

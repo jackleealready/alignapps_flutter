@@ -47,9 +47,10 @@ final class AlignappsCore {
 
     func start() -> String {
         lock.lock()
-        defer { lock.unlock() }
         if initialized {
-            return storage.installId
+            let existing = storage.installId
+            lock.unlock()
+            return existing
         }
         if !storage.hasConsent {
             storage.consent = config.initialConsent
@@ -76,19 +77,15 @@ final class AlignappsCore {
             storage.installEventId = event["event_id"] as? String
             queue.add(event)
         }
-        if config.autoTrackSessions {
-            if firstLaunch {
-                queue.add(buildEvent(
-                    name: "open",
-                    type: "open",
-                    properties: [:],
-                    revenue: nil,
-                    currency: nil,
-                    attribution: nil
-                ))
-            } else {
-                startSessionIfNeeded()
-            }
+        if config.autoTrackSessions && firstLaunch {
+            queue.add(buildEvent(
+                name: "open",
+                type: "open",
+                properties: [:],
+                revenue: nil,
+                currency: nil,
+                attribution: nil
+            ))
         }
         registerLifecycle()
         startTimer()
@@ -97,7 +94,17 @@ final class AlignappsCore {
         initialized = true
         sanitizeTrackingSignalsIfNeeded()
         logger.info("AlignApps initialized installId=\(installId)")
-        if config.enableOdm {
+
+        let shouldStartSession = config.autoTrackSessions && !firstLaunch
+        let enableOdm = config.enableOdm
+        // Release the lock before any call that re-enters it (flush / startSessionIfNeeded).
+        // NSLock is not recursive; calling flush() while holding lock deadlocks the main thread.
+        lock.unlock()
+
+        if shouldStartSession {
+            startSessionIfNeeded()
+        }
+        if enableOdm {
             var odmFlushed = false
             let finishOdm = { [weak self] in
                 guard let self else { return }
