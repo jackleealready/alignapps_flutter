@@ -3,6 +3,8 @@
 ## 0.5.3 - 2026-11-29
 
 - iOS: 修复启动死锁。`start()` 持有非递归 `NSLock` 时调用 `flush()` / `startSessionIfNeeded()`，导致二次启动（session 过期）或 `enableOdm=false` 首次启动时同线程重入锁卡死（8badf0d）。改为初始化完成后释放锁再执行 flush。
+- Android: 原生 SDK 升级到 0.2.2，事件 device JSON 上报 `country_code`（Locale 国家），用于 Google App Conversion 的 `ctry_c`。
+- iOS: 已上报 `country_code`，本次无改动。
 
 ## 0.5.2 - 2026-11-27
 
