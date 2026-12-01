@@ -8,6 +8,8 @@ AlignApps 归因 SDK 的 Flutter 桥接插件，支持 Android 与 iOS。
 - iOS：`ios/Classes` 内含原生 Swift 实现，iOS 14.5+。
 - iOS 使用 IDFV、IDFA（ATT 授权后）、SKAdNetwork、Google ODM；ATT 拒绝时不采集/不回传 Meta `anon_id`，与 Adjust 一致。
 
+> 原生 Android（不通过 Flutter）接入，见 [ANDROID.md](ANDROID.md)。
+
 ## 准备内容
 
 ### 通用
