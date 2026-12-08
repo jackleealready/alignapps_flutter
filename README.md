@@ -45,7 +45,7 @@ dependencies:
   alignapps_flutter:
     git:
       url: https://github.com/jackleealready/alignapps_flutter.git
-      ref: v0.5.2
+      ref: v0.5.4
 
   # 仅 iOS 需要（Android 不会调用）
   app_tracking_transparency: ^2.0.7   # 请求 ATT
@@ -143,6 +143,10 @@ cd ios && LANG=en_US.UTF-8 pod install --repo-update
 
 如果启动就初始化，install 可能先以“无 IDFA”上报；后续拿到 IDFA 只能靠服务端补（Meta 可重发，Google 的 install 不会补发）。用户拒绝 ATT 时也要照常初始化，不要因为没 IDFA 就不 init。
 
+> **关于 IDFA 补采（iOS）**：SDK 会在启动和每次回到前台时检查 ATT/IDFA 状态。即使 ATT 是由其它插件（例如 `app_tracking_transparency`）在 init 之后才授权的，SDK 也会自动把 IDFA 回填到本地 install 事件，并调用 `install-attributions/refresh` 同步到服务端；无需手动调用。IDFA 需要同时满足：`advertisingId=true` 同意、ATT 状态为 `authorized`、且不是模拟器（模拟器 IDFA 恒为 0，会被忽略）。
+>
+> **关于 Facebook SDK**：README 示例中**无论是否授权 ATT 都会 `initializeSdk()`**，但始终 `setAutoLogAppEventsEnabled(false)`，且未授权时 `setAdvertiserIdCollectionEnabled(false)`，因此不会自行上报事件、也不采集 IDFA；仅在 ATT 授权时才读取/回传 `anon_id`。**AlignApps 本身无论是否授权 ATT 都必须初始化**；否则连安装事件都不会上报。
+
 > 如果 App 依赖冷启动深链或启动即埋点，请在 init 前缓存，init 后再处理；延迟初始化会错过 init 之前的这些事件。
 
 ```dart
@@ -165,17 +169,24 @@ Future<void> initAlignApps({
     // 1) 先做引导/ATT，再初始化；不要在 App 启动时直接 init。
     attStatus = await AppTrackingTransparency.requestTrackingAuthorization();
 
-    // 2) 只有 ATT 授权时才读取 Meta anon_id；拒绝时不采集、不回传。
+    // 2) 无论是否授权 ATT 都初始化 FBSDK；两个开关都必须在 initializeSdk() 之前设置：
+    //    - 始终关闭 Meta 自动事件（事件统一由 AlignApps 上报，避免重复）；
+    //    - 仅 ATT 授权时允许 FBSDK 采集 IDFA，未授权时禁止。
+    final fb = FacebookAppEvents();
+    await fb.setAutoLogAppEventsEnabled(false);
+
     if (attStatus == TrackingStatus.authorized) {
-      final fb = FacebookAppEvents();
-      await fb.setAutoLogAppEventsEnabled(false);
+      await fb.setAdvertiserIdCollectionEnabled(true);
+      await fb.initializeSdk();
+      // 3) 只有 ATT 授权时才读取并回传 anon_id；未授权不采集、不回传。
+      metaAnonId = await _readAnonId(fb);
+    } else {
       await fb.setAdvertiserIdCollectionEnabled(false);
       await fb.initializeSdk();
-      metaAnonId = await _readAnonId(fb);
     }
   }
 
-  // 3) 初始化 AlignApps（Android 到这就结束）。
+  // 4) 初始化 AlignApps（Android 到这就结束）。
   await AlignappsFlutter.initialize(
     AlignappsConfig(
       appKey: 'YOUR_APP_KEY',
@@ -232,9 +243,11 @@ final installId = await AlignappsFlutter.getInstallId();
 
 > 客户端不需要调用 `track` / `trackPurchase`；安装事件由 SDK 初始化时自动上报。
 
-## 从 0.4.x 升级到 0.5.2
+## 从 0.4.x / 0.5.x 升级到 0.5.4
 
-1. 把 `ref` 改成 `v0.5.2`（或你实际发布的分支/commit）。
+> 0.5.4 主要修复 iOS 的 IDFA 获取与 ATT 晚授权补采，并调整了 iOS 初始化示例（始终初始化 FBSDK）。建议所有 iOS 接入方升级：`flutter pub upgrade alignapps_flutter` + `cd ios && pod install`。
+
+1. 把 `ref` 改成 `v0.5.4`（或你实际发布的分支/commit）。
 2. 执行 `flutter pub get`；如果 `pubspec.lock` 仍锁定旧 commit，执行 `flutter pub upgrade alignapps_flutter`。
 3. 按第三步创建 `ios/Flutter/AlignappsPrivacyDomain.txt`（写 consent 域）。
 4. 重新 `pod install`。缺少该文件时 iOS 构建会失败（这是有意设计）。
@@ -247,11 +260,24 @@ final installId = await AlignappsFlutter.getInstallId();
 **Q：ATT 拒绝后还能用 anon_id 吗？**
 不会。SDK 会忽略并清理 `anon_id`，拒绝场景靠 SKAdNetwork / Google ODM / 服务端兜底。
 
+**Q：为什么同意/授权后还是拿不到 IDFA？**
+按顺序排查：
+1. 是否真的弹了 ATT 并点了“允许跟踪”（`getAttStatus()` 返回 `authorized`）；只改了 consent、没授权 ATT 是不会拿到 IDFA 的。
+2. `Info.plist` 是否有 `NSUserTrackingUsageDescription`（没有则无法弹 ATT）。
+3. 是否在 **模拟器** 上测试（模拟器 IDFA 恒为 0）。
+4. `AlignappsConsent.advertisingId` 是否为 `true`。
+满足后 SDK 会在启动/前台自动补采，无需手动刷新。
+
 **Q：可以只拿 anon_id、不让 Facebook 上报事件吗？**
-可以，仅在 ATT 授权时读取。方法里已经：
-- `setAutoLogAppEventsEnabled(false)`：关闭 Meta 自动事件上报；
-- `setAdvertiserIdCollectionEnabled(false)`：不让 FBSDK 采集 IDFA。
-事件统一由 AlignApps 上送。注意 FBSDK 初始化本身仍会初始化 SDK，但不会记录 app 事件。
+可以。推荐写法（见第五步示例）：无论是否授权 ATT 都 `initializeSdk()`。
+- `setAutoLogAppEventsEnabled(false)`：始终关闭 Meta 自动事件上报（事件统一由 AlignApps 上报）。
+- `setAdvertiserIdCollectionEnabled(...)`：ATT 授权时设 `true`、未授权设 `false`；**这个必须在 `initializeSdk()` 之前设置**，init 后再改通常不生效。
+- 仅在 ATT 授权时 `getAnonymousId()` 并回传 anon_id。
+> 说明：AlignApps 的 IDFA 是自己用 `ASIdentifierManager` 读的，不依赖 FBSDK 采集；若 FBSDK 只为拿 `anon_id`，也可以一直设 `false`。
+
+**Q：始终初始化 FBSDK 和“仅 ATT 授权时初始化”有什么区别？**
+- 始终初始化（本例）：行为更稳定，任何时刻都能随时读到 `anon_id`；关闭自动事件 + IDFA 采集后不会自行上报事件。代价是**未同意 ATT 的用户也会启动 FBSDK**，需要你评估自家隐私协议与 Apple 5.1.2(i) 风险。
+- 仅授权时初始化（更保守）：未授权用户完全不启动 FBSDK，隐私风险最低，但需要 ATT 授权后才 init 才能拿到 `anon_id`。两种都可行，按你的合规策略选。
 
 **Q：以后不投 Meta 了怎么办？**
 不用改代码。`anon_id` 只在 ATT 授权时采集，不投 Meta 时平台不会用到它，没有副作用；如果某天想彻底移除 Meta SDK，再删掉 iOS 那段和对应依赖即可。

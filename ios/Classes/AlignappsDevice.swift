@@ -5,7 +5,7 @@ import Foundation
 import UIKit
 
 struct AlignappsDevice {
-    static let sdkVersion = "0.5.3"
+    static let sdkVersion = "0.5.4"
 
     static func attStatus() -> String {
         if #available(iOS 14, *) {
@@ -21,8 +21,14 @@ struct AlignappsDevice {
     }
 
     static func idfa(consent: AlignappsConsent) -> String? {
-        guard consent.advertisingId, attStatus() == "authorized" else { return nil }
-        guard ASIdentifierManager.shared().isAdvertisingTrackingEnabled else { return nil }
+        guard consent.advertisingId else { return nil }
+        if #available(iOS 14, *) {
+            // iOS 14+ uses App Tracking Transparency, not the deprecated
+            // ASIdentifierManager.isAdvertisingTrackingEnabled flag.
+            guard ATTrackingManager.trackingAuthorizationStatus == .authorized else { return nil }
+        } else {
+            guard ASIdentifierManager.shared().isAdvertisingTrackingEnabled else { return nil }
+        }
         let value = ASIdentifierManager.shared().advertisingIdentifier.uuidString
         if value.isEmpty || value == "00000000-0000-0000-0000-000000000000" {
             return nil

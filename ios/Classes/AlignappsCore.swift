@@ -101,6 +101,7 @@ final class AlignappsCore {
         // NSLock is not recursive; calling flush() while holding lock deadlocks the main thread.
         lock.unlock()
 
+        syncIdfaIfNeeded()
         if shouldStartSession {
             startSessionIfNeeded()
         }
@@ -345,7 +346,7 @@ final class AlignappsCore {
             }
             ATTrackingManager.requestTrackingAuthorization { [weak self] status in
                 if let self {
-                    self.refreshIdfa()
+                    self.syncIdfaIfNeeded()
                 }
                 completion(Int(status.rawValue))
             }
@@ -372,20 +373,36 @@ final class AlignappsCore {
         skan.disable()
     }
 
-    private func refreshIdfa() {
+    /// Keeps the queued install event and the server-side install attribution in sync
+    /// with the current ATT/IDFA state. This runs on start and on foreground so a late
+    /// ATT grant works even when ATT is requested by another plugin (e.g.
+    /// app_tracking_transparency) instead of the SDK's own request method.
+    private func syncIdfaIfNeeded() {
         let device = AlignappsDevice.snapshot(consent: storage.consent)
+        let status = device["att_status"] as? String
+        if !trackingAllowed {
+            sanitizeTrackingSignalsIfNeeded()
+            storage.lastSyncedAttStatus = status
+            storage.lastSyncedIdfa = nil
+            return
+        }
+        guard let idfa = device["idfa"] as? String, !idfa.isEmpty else { return }
+        if storage.lastSyncedAttStatus == status, storage.lastSyncedIdfa == idfa {
+            return
+        }
+        storage.lastSyncedAttStatus = status
+        storage.lastSyncedIdfa = idfa
         if let installEventId = storage.installEventId, queue.installEvent() != nil {
             queue.update(eventId: installEventId) { event in
                 event["device"] = device
             }
         }
-        sanitizeTrackingSignalsIfNeeded()
         if storage.consent.analytics {
             uploader.refreshInstallDevice(
                 installId: storage.installId,
-                idfa: device["idfa"] as? String,
+                idfa: idfa,
                 idfv: device["idfv"] as? String,
-                attStatus: device["att_status"] as? String,
+                attStatus: status,
                 lat: device["lat"] as? Bool,
                 metaAnonId: trackingAllowed ? storage.metaAnonId : nil,
                 baseUrl: uploadBaseUrl()
@@ -496,6 +513,7 @@ final class AlignappsCore {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            self?.syncIdfaIfNeeded()
             self?.startSessionIfNeeded()
         })
     }

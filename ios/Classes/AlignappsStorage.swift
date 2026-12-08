@@ -17,6 +17,8 @@ final class AlignappsStorage {
         static let metaAnonId = "com.alignapps.metaAnonId"
         static let firstLaunchAt = "com.alignapps.firstLaunchAt"
         static let skanConversionValue = "com.alignapps.skanConversionValue"
+        static let lastSyncedAttStatus = "com.alignapps.lastSyncedAttStatus"
+        static let lastSyncedIdfa = "com.alignapps.lastSyncedIdfa"
     }
 
     var installId: String {
@@ -102,6 +104,16 @@ final class AlignappsStorage {
     var skanConversionValue: Int {
         get { defaults.integer(forKey: Keys.skanConversionValue) }
         set { defaults.set(newValue, forKey: Keys.skanConversionValue) }
+    }
+
+    var lastSyncedAttStatus: String? {
+        get { defaults.string(forKey: Keys.lastSyncedAttStatus) }
+        set { defaults.set(newValue, forKey: Keys.lastSyncedAttStatus) }
+    }
+
+    var lastSyncedIdfa: String? {
+        get { defaults.string(forKey: Keys.lastSyncedIdfa) }
+        set { defaults.set(newValue, forKey: Keys.lastSyncedIdfa) }
     }
 
     func loadEvents() -> [[String: Any]] {

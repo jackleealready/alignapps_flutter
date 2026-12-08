@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.4 - 2026-12-08
+
+- iOS: 修复 IDFA 获取。iOS 14+ 不再用已废弃的 `ASIdentifierManager.isAdvertisingTrackingEnabled` 作为二次判断，ATT 授权后能正确读到 IDFA。
+- iOS: ATT 晚授权自动补采。SDK 在启动和回前台时检测 ATT/IDFA；若 ATT 在 init 之后（例如由 `app_tracking_transparency` 触发）才授权，会自动回填本地 install 事件并调用 `install-attributions/refresh` 同步服务端，带去重避免重复请求。
+- 文档: iOS 初始化流程改为始终初始化 FBSDK，并在 `initializeSdk()` 之前按 ATT 状态设置 `setAdvertiserIdCollectionEnabled`；仅在 ATT 授权时读取/回传 `anon_id`。
+- Demo: 接入 `app_tracking_transparency` + `facebook_app_events`，按“ATT → FBSDK → AlignApps”顺序初始化。
+- 文档/构建: 补充 Android 原生接入文档与 AAR 更新。
+
 ## 0.5.3 - 2026-11-29
 
 - iOS: 修复启动死锁。`start()` 持有非递归 `NSLock` 时调用 `flush()` / `startSessionIfNeeded()`，导致二次启动（session 过期）或 `enableOdm=false` 首次启动时同线程重入锁卡死（8badf0d）。改为初始化完成后释放锁再执行 flush。
