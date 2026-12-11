@@ -14,56 +14,77 @@ final class AlignappsCore {
     private let odmFlushLock = NSLock()
 
     private var initialized = false
+    private var isShutDown = false
     private var flushing = false
     private var flushTimer: Timer?
     private var observers: [NSObjectProtocol] = []
     var onSkanUpdated: (([String: String]) -> Void)?
 
     init(config: AlignappsConfig) {
-        self.config = config
-        self.logger = AlignappsLogger(level: config.logLevel)
-        self.queue = AlignappsQueue(storage: storage, maxSize: config.maxQueueSize)
-        self.uploader = AlignappsUploader(config: config)
-        self.skan = AlignappsSkan(storage: storage, config: config, logger: logger)
-        self.odm = AlignappsOdm(storage: storage, config: config, logger: logger)
+        var effectiveConfig = config
+        if !AlignappsDevice.isTrackingUsageDeclared {
+            effectiveConfig.trackingServerUrl = nil
+        }
+        self.config = effectiveConfig
+        self.logger = AlignappsLogger(level: effectiveConfig.logLevel)
+        self.queue = AlignappsQueue(storage: storage, maxSize: effectiveConfig.maxQueueSize)
+        self.uploader = AlignappsUploader(config: effectiveConfig)
+        self.skan = AlignappsSkan(storage: storage, config: effectiveConfig, logger: logger)
+        self.odm = AlignappsOdm(storage: storage, config: effectiveConfig, logger: logger)
         self.skan.onUpdated = { [weak self] data in
             self?.onSkanUpdated?(data)
         }
     }
 
-    private var trackingAllowed: Bool {
-        storage.consent.advertisingId && AlignappsDevice.attStatus() == "authorized"
+    deinit {
+        shutdown()
     }
 
-    private func uploadBaseUrl() -> String {
-        let allowed = trackingAllowed
-        if allowed, let consentUrl = AlignappsPrivacy.consentBaseUrl() {
-            logger.debug("upload_base_url=\(consentUrl) tracking_allowed=true")
-            return consentUrl
+    func shutdown() {
+        lock.lock()
+        isShutDown = true
+        initialized = false
+        let timer = flushTimer
+        flushTimer = nil
+        let activeObservers = observers
+        observers.removeAll()
+        onSkanUpdated = nil
+        skan.onUpdated = nil
+        lock.unlock()
+
+        if let timer {
+            if Thread.isMainThread {
+                timer.invalidate()
+            } else {
+                DispatchQueue.main.async {
+                    timer.invalidate()
+                }
+            }
         }
-        logger.debug("upload_base_url=\(config.serverUrl) tracking_allowed=\(allowed)")
-        return config.serverUrl
+        activeObservers.forEach { NotificationCenter.default.removeObserver($0) }
     }
 
     func start() -> String {
         lock.lock()
         if initialized {
-            let existing = storage.installId
+            let existingInstallId = storage.installId
             lock.unlock()
-            return existing
+            return existingInstallId
         }
+        isShutDown = false
         if !storage.hasConsent {
             storage.consent = config.initialConsent
         }
         if let token = config.installToken, !token.isEmpty {
             storage.installToken = token
         }
-        if trackingAllowed,
+        if isTrackingEndpointAuthorized,
            let anonId = config.metaAnonId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !anonId.isEmpty {
             storage.metaAnonId = anonId
-        } else if !trackingAllowed {
+        } else if !isTrackingEndpointAuthorized {
             storage.metaAnonId = nil
+            storage.googleOdmInfo = nil
         }
         let installId = storage.installId
         _ = storage.firstLaunchAt
@@ -77,62 +98,69 @@ final class AlignappsCore {
             storage.installEventId = event["event_id"] as? String
             queue.add(event)
         }
-        if config.autoTrackSessions && firstLaunch {
-            queue.add(buildEvent(
-                name: "open",
-                type: "open",
-                properties: [:],
-                revenue: nil,
-                currency: nil,
-                attribution: nil
-            ))
+        if config.autoTrackSessions {
+            if firstLaunch {
+                queue.add(buildEvent(
+                    name: "open",
+                    type: "open",
+                    properties: [:],
+                    revenue: nil,
+                    currency: nil,
+                    attribution: nil
+                ))
+            } else {
+                _ = startSessionIfNeeded(flushImmediately: false)
+            }
         }
         registerLifecycle()
         startTimer()
         skan.register()
         skan.update(eventName: "install")
         initialized = true
-        sanitizeTrackingSignalsIfNeeded()
+        let shouldFetchOdm = config.enableOdm && isTrackingEndpointAuthorized
         logger.info("AlignApps initialized installId=\(installId)")
-
-        let shouldStartSession = config.autoTrackSessions && !firstLaunch
-        let enableOdm = config.enableOdm
-        // Release the lock before any call that re-enters it (flush / startSessionIfNeeded).
-        // NSLock is not recursive; calling flush() while holding lock deadlocks the main thread.
         lock.unlock()
 
-        syncIdfaIfNeeded()
-        if shouldStartSession {
-            startSessionIfNeeded()
-        }
-        if enableOdm {
-            var odmFlushed = false
-            let finishOdm = { [weak self] in
-                guard let self else { return }
-                self.odmFlushLock.lock()
-                if odmFlushed {
-                    self.odmFlushLock.unlock()
-                    return
-                }
-                odmFlushed = true
-                self.odmFlushLock.unlock()
-                // Avoid re-entering the main lock when ODM info is already cached.
-                DispatchQueue.main.async { self.flush() }
-            }
-            odm.fetchIfNeeded { [weak self] info in
-                guard let self else { return }
-                if let info, let eventId = self.storage.installEventId {
-                    self.queue.update(eventId: eventId) { event in
-                        event["google_odm_info"] = info
-                    }
-                }
-                finishOdm()
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { finishOdm() }
+        if shouldFetchOdm {
+            fetchOdmAndFlush()
         } else {
             flush()
         }
         return installId
+    }
+
+    private var isTrackingEndpointAuthorized: Bool {
+        AlignappsDevice.isTrackingUsageDeclared
+            && storage.consent.advertisingId
+            && AlignappsDevice.attStatus() == "authorized"
+    }
+
+    private func fetchOdmAndFlush() {
+        var odmFlushed = false
+        let finishOdm = { [weak self] in
+            guard let self else { return }
+            self.odmFlushLock.lock()
+            if odmFlushed {
+                self.odmFlushLock.unlock()
+                return
+            }
+            odmFlushed = true
+            self.odmFlushLock.unlock()
+            // Avoid re-entering the main lock when ODM info is already cached.
+            DispatchQueue.main.async { self.flush() }
+        }
+        odm.fetchIfNeeded { [weak self] info in
+            guard let self else { return }
+            if self.isTrackingEndpointAuthorized,
+               let info,
+               let eventId = self.storage.installEventId {
+                self.queue.update(eventId: eventId) { event in
+                    event["google_odm_info"] = info
+                }
+            }
+            finishOdm()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { finishOdm() }
     }
 
     var installId: String? {
@@ -192,9 +220,45 @@ final class AlignappsCore {
 
     func setConsent(_ consent: AlignappsConsent) {
         storage.consent = consent
-        sanitizeTrackingSignalsIfNeeded()
+        let allowTrackingData = isTrackingEndpointAuthorized
+        if !allowTrackingData {
+            storage.googleOdmInfo = nil
+        }
+        let snapshot = AlignappsDevice.snapshot(consent: consent)
+        let adConsent = consent.toAdConsentMap()
+        let metaAnonId = storage.metaAnonId
+        let googleOdmInfo = storage.googleOdmInfo
+        queue.updateAll { item in
+            guard item["event_id"] is String else { return }
+            item["device"] = snapshot
+            if adConsent.isEmpty {
+                item.removeValue(forKey: "consent")
+            } else {
+                item["consent"] = adConsent
+            }
+            if allowTrackingData {
+                if let metaAnonId, !metaAnonId.isEmpty {
+                    item["meta_anon_id"] = metaAnonId
+                }
+                if (item["event_type"] as? String) == "install",
+                   let odm = googleOdmInfo,
+                   !odm.isEmpty {
+                    item["google_odm_info"] = odm
+                }
+            } else {
+                item.removeValue(forKey: "meta_anon_id")
+                item.removeValue(forKey: "google_odm_info")
+            }
+        }
         if consent.analytics {
-            flush()
+            if allowTrackingData && config.enableOdm && (storage.googleOdmInfo ?? "").isEmpty {
+                fetchOdmAndFlush()
+            } else {
+                flush()
+            }
+            if isTrackingEndpointAuthorized && queue.installEvent() == nil {
+                refreshIdfa()
+            }
         }
     }
 
@@ -226,21 +290,25 @@ final class AlignappsCore {
         flush()
     }
 
-    /// Set the anonymous ID generated by the Meta App Events SDK so it can be used
-    /// as an additional match key when tracking is allowed (ATT authorized).
+    /// Set the anonymous ID generated by the Meta App Events SDK so it can be forwarded
+    /// to Meta CAPI for matching when IDFA is unavailable (ATT denied).
     func setMetaAnonId(_ anonId: String) {
         let normalized = anonId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard normalized.count >= 1, normalized.count <= 255 else {
             logger.warn("Invalid Meta anon_id")
             return
         }
-        guard trackingAllowed else {
-            sanitizeTrackingSignalsIfNeeded()
+        guard isTrackingEndpointAuthorized else {
+            storage.metaAnonId = nil
+            queue.updateAll { item in
+                item.removeValue(forKey: "meta_anon_id")
+            }
             logger.warn("Ignoring Meta anon_id because tracking is not allowed")
             return
         }
         storage.metaAnonId = normalized
-        if let installEventId = storage.installEventId, queue.installEvent() != nil {
+        if let installEventId = storage.installEventId,
+           queue.installEvent() != nil {
             queue.update(eventId: installEventId) { event in
                 event["meta_anon_id"] = normalized
             }
@@ -252,7 +320,7 @@ final class AlignappsCore {
             attStatus: nil,
             lat: nil,
             metaAnonId: normalized,
-            baseUrl: uploadBaseUrl()
+            trackingAllowed: isTrackingEndpointAuthorized
         )
         flush()
     }
@@ -302,11 +370,7 @@ final class AlignappsCore {
             return
         }
         let batch = Array(events.prefix(50))
-        uploader.upload(
-            events: batch,
-            installId: storage.installId,
-            baseUrl: uploadBaseUrl()
-        ) { [weak self] result in
+        uploader.upload(events: batch, installId: storage.installId, trackingAllowed: isTrackingEndpointAuthorized) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
@@ -334,21 +398,23 @@ final class AlignappsCore {
 
     func requestTrackingAuthorization(completion: @escaping (Int) -> Void) {
         if #available(iOS 14, *) {
-            let description = Bundle.main.object(
-                forInfoDictionaryKey: "NSUserTrackingUsageDescription"
-            ) as? String
-            guard let description,
-                  !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                logger.error("NSUserTrackingUsageDescription missing; skipping ATT request")
-                sanitizeTrackingSignalsIfNeeded()
-                completion(Int(ATTrackingManager.AuthorizationStatus.denied.rawValue))
+            let usage = (Bundle.main.object(forInfoDictionaryKey: "NSUserTrackingUsageDescription") as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !usage.isEmpty else {
+                completion(Int(ATTrackingManager.trackingAuthorizationStatus.rawValue))
                 return
             }
-            ATTrackingManager.requestTrackingAuthorization { [weak self] status in
-                if let self {
-                    self.syncIdfaIfNeeded()
+            DispatchQueue.main.async {
+                guard UIApplication.shared.applicationState == .active else {
+                    completion(Int(ATTrackingManager.trackingAuthorizationStatus.rawValue))
+                    return
                 }
-                completion(Int(status.rawValue))
+                ATTrackingManager.requestTrackingAuthorization { [weak self] status in
+                    if let self {
+                        self.refreshIdfa()
+                    }
+                    completion(Int(status.rawValue))
+                }
             }
         } else {
             completion(3)
@@ -373,25 +439,8 @@ final class AlignappsCore {
         skan.disable()
     }
 
-    /// Keeps the queued install event and the server-side install attribution in sync
-    /// with the current ATT/IDFA state. This runs on start and on foreground so a late
-    /// ATT grant works even when ATT is requested by another plugin (e.g.
-    /// app_tracking_transparency) instead of the SDK's own request method.
-    private func syncIdfaIfNeeded() {
+    private func refreshIdfa() {
         let device = AlignappsDevice.snapshot(consent: storage.consent)
-        let status = device["att_status"] as? String
-        if !trackingAllowed {
-            sanitizeTrackingSignalsIfNeeded()
-            storage.lastSyncedAttStatus = status
-            storage.lastSyncedIdfa = nil
-            return
-        }
-        guard let idfa = device["idfa"] as? String, !idfa.isEmpty else { return }
-        if storage.lastSyncedAttStatus == status, storage.lastSyncedIdfa == idfa {
-            return
-        }
-        storage.lastSyncedAttStatus = status
-        storage.lastSyncedIdfa = idfa
         if let installEventId = storage.installEventId, queue.installEvent() != nil {
             queue.update(eventId: installEventId) { event in
                 event["device"] = device
@@ -400,29 +449,13 @@ final class AlignappsCore {
         if storage.consent.analytics {
             uploader.refreshInstallDevice(
                 installId: storage.installId,
-                idfa: idfa,
+                idfa: device["idfa"] as? String,
                 idfv: device["idfv"] as? String,
-                attStatus: status,
+                attStatus: device["att_status"] as? String,
                 lat: device["lat"] as? Bool,
-                metaAnonId: trackingAllowed ? storage.metaAnonId : nil,
-                baseUrl: uploadBaseUrl()
+                metaAnonId: isTrackingEndpointAuthorized ? storage.metaAnonId : nil,
+                trackingAllowed: isTrackingEndpointAuthorized
             )
-        }
-    }
-
-    private func sanitizeTrackingSignalsIfNeeded() {
-        guard !trackingAllowed else { return }
-        storage.metaAnonId = nil
-        let events = queue.all()
-        for event in events {
-            guard let eventId = event["event_id"] as? String else { continue }
-            queue.update(eventId: eventId) { item in
-                if var device = item["device"] as? [String: Any] {
-                    device.removeValue(forKey: "idfa")
-                    item["device"] = device
-                }
-                item.removeValue(forKey: "meta_anon_id")
-            }
         }
     }
 
@@ -474,10 +507,10 @@ final class AlignappsCore {
         if let attribution, !attribution.isEmpty {
             event["attribution"] = attribution
         }
-        if let odm = storage.googleOdmInfo, !odm.isEmpty {
+        if isTrackingEndpointAuthorized, let odm = storage.googleOdmInfo, !odm.isEmpty {
             event["google_odm_info"] = odm
         }
-        if trackingAllowed, let metaAnonId = storage.metaAnonId, !metaAnonId.isEmpty {
+        if isTrackingEndpointAuthorized, let metaAnonId = storage.metaAnonId, !metaAnonId.isEmpty {
             event["meta_anon_id"] = metaAnonId
         }
         let adConsent = storage.consent.toAdConsentMap()
@@ -487,11 +520,12 @@ final class AlignappsCore {
         return event
     }
 
-    private func startSessionIfNeeded() {
+    @discardableResult
+    private func startSessionIfNeeded(flushImmediately: Bool = true) -> Bool {
         let now = Date().timeIntervalSince1970
         let last = storage.sessionStartedAt
         let expired = last == 0 || now - last > config.sessionTimeoutSeconds
-        guard expired else { return }
+        guard expired else { return false }
         storage.sessionId = UUID().uuidString.lowercased()
         storage.sessionStartedAt = now
         queue.add(buildEvent(
@@ -502,7 +536,10 @@ final class AlignappsCore {
             currency: nil,
             attribution: nil
         ))
-        flush()
+        if flushImmediately {
+            flush()
+        }
+        return true
     }
 
     private func registerLifecycle() {
@@ -513,7 +550,6 @@ final class AlignappsCore {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.syncIdfaIfNeeded()
             self?.startSessionIfNeeded()
         })
     }
@@ -522,6 +558,9 @@ final class AlignappsCore {
         guard flushTimer == nil else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard !self.isShutDown, self.flushTimer == nil else { return }
             self.flushTimer = Timer.scheduledTimer(
                 withTimeInterval: self.config.flushIntervalSeconds,
                 repeats: true
